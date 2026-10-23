@@ -1,0 +1,20 @@
+gem-ws-to-midi
+Converter for GEM (General Music) WS1 / WS2 / WS3 (WS I, WS II, WS III)
+floppy dumps to Standard MIDI Files, including the reverse-engineered
+description of the file format.
+
+Copyright 2026 Gianluca Cacace
+
+This product includes software and file-format research developed by
+Gianluca Cacace (original project: gem-ws-to-midi).
+
+Any work that uses, modifies or extends this software or the format
+description it contains must keep this NOTICE and credit the original
+project, as required by section 4 of the Apache License, Version 2.0.
+
+The files in the demo/ folder are the GEM WS demonstration disk. They are
+not covered by this license and remain the property of their respective
+owners; they are included only to demonstrate the converter.
+
+GEM, General Music, WS1, WS2 and WS3 are names and trademarks of their
+respective owners. This project is not affiliated with or endorsed by them.

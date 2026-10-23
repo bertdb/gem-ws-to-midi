@@ -1,0 +1,7 @@
+# Python
+__pycache__/
+*.pyc
+
+# Converter output (default output folder names)
+midi/
+styles/
