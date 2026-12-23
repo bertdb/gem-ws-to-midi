@@ -16,33 +16,38 @@ Each .ALL file is a raw dump of the keyboard RAM (60415 bytes).  File offset
 
 Sounds: 128 records of 32 bytes at file offset 0x0C, each holding a 7-char
 name followed by the sound's settings.  In WS2 files the settings include a
-timbre byte (at offset name + 0x0f): a 6-bit number indexing a fixed list 
-of 64 factory timbres (TIMBRE_LIST below).
+timbre byte (name + 0x0f): a 6-bit number indexing a fixed list of 64
+factory timbres (TIMBRE_LIST below), which is one way to map a voice to a
+General MIDI instrument.  The timbre is not tied to the sound name, so it
+keeps pointing at the same instrument even when the sound is renamed.
 
 A .SEQ file holds only the sequencer part of the dump (the .ALL file from
 offset 0x4400 on, 43007 bytes); its sound names come from a .VCE file
 (6-byte header, then 32-byte sound records) in the same folder, if present.
 
-Setups ("globals"), file offset 0x13CB, 128 records of 96 bytes: 0-31
-keyboard setups, 32-63 one per song slot, 64-127 one per style.  A record
-is a 7-char name, 2 bytes, then 5 part records of 13 bytes,
-[flags/volume][sound][part number]..., parts 0-4 matching tracks 0-4.
-A .GLO file holds the same records, starting at offset 0x5F.
+Setups ("globals"), file offset 0x1372, 128 records of 96 bytes: 0-31
+keyboard setups, 32-63 one per song pattern, 64-127 one per style.  A record
+is a settings byte, then 5 part records of 13 bytes (instrument at part
++2, parts 0-4 matching tracks 0-4), then settings and a 7-char name
+at record + 0x59.  A .GLO file holds the same records after a 6-byte 
+section header.
 
-Styles: the even pointer entries (j = 2*k) are the 32 user-style slots k.
-Each of those entries holds four pattern addresses, one per byte position:
-    +0 Fill            (usually 1 bar; the Fill button)
-    +1 Intro/Ending    (the Intro/End button; one pattern serves as both)
-    +2 Main loop       (1-8 bars)
-    +3 Variation       (an alternative main loop; not every style has one)
+Styles: each user style k uses three consecutive start-pointer rows, and
+its patterns are stored consecutively in memory, in playback order:
+    Intro  (last position of the previous odd row, j = 2*k-1)
+    Fill, End, Major loop, Minor loop   (even row j = 2*k, +0..+3)
+    7th loop                             (odd row j = 2*k+1, +0)
+The Fill is the Fill button; End is the End button; the Major loop is the
+main pattern; the Minor loop is separately stored, as is the 7th loop.
 Tracks: 0 drums, 1 bass, 2-3 accompaniment.  Every pattern is written over
-one major chord, whose root is byte 1 of the pattern's first record (almost
-always C, sometimes A).  Style directory at 0x4666, 9 bytes per slot like the
+one maj/min/7th chord, whose root is byte 1 of the pattern's first record (often
+C or G, sometimes A).  Style directory at 0x4666, 9 bytes per slot like the
 song directory; slot k's sounds are in setup 64+k.  With --chords the
-converter plays a style over a chord sequence, switching sections with
-[Intro] [Fill] [Main] [Var] [End]: bass and accompaniment are transposed
-from the pattern's chord to each chord's root and their thirds, sixths and
-sevenths adjusted to the chord type, as an arranger keyboard does.
+converter plays a style over a chord sequence, picking the loop per bar from
+the chord's type (major / minor / 7th), and switching sections with
+[Intro] [Fill] [End] [Main] [Minor] [7] [End]: bass and accompaniment are
+transposed from the pattern's root to each chord's root and their thirds,
+sixths and sevenths adjusted to the chord type, as an arranger keyboard does.
 
 Song chains, file offset 0x48FE: 128 entries of 2 bytes [count][0x20+slot].
 An entry with count 0 starts a chain; following entries play their slot
@@ -90,12 +95,22 @@ RAM_OFFSET = 0x1301
 SEQ_START = 0x5F00
 BLOCK = 0x80
 DIR_OFFSET = 0x4546
-# Each start-pointer entry holds 4 addresses (bytes +0..+3).  For a user
-# style they are its four patterns, as played by the keyboard's buttons.
-SECTION_POS = {'fill': 0, 'ending': 1, 'main': 2, 'variation': 3}
+# Each user style k owns six start pointers, stored consecutively in memory
+# in playback order:
+#   Intro  Fill  End  Major  Minor  7th
+#   pos0   pos1  pos2 pos3   pos4   pos5
+# The pointer of position p of style k sits at hi byte 0x49FF + 8*k + p and
+# lo byte 0x4AFF + 8*k + p (the tables are split hi/lo, 8 bytes per style,
+# of which the first six are used).  Style 0's Intro is the hi byte just
+# before the hi table (0x49FF) with its lo byte at 0x4AFF; every later
+# style's Intro is the last pointer of the previous style's block.
+# The Major pattern is written over a major chord, the Minor over a minor 
+# chord (often on a different root note), and similarly for the 7th.
+# The arranger picks major/minor/7th per bar from the chord being played.
+SECTION_POS = {'intro': 0, 'fill': 1, 'ending': 2, 'main': 3, 'minor': 4, 'seven': 5}
 STYLE_DIR = 0x4666
-PTR_HI = 0x4A00
-PTR_LO = 0x4B00
+PTR_HI = 0x49FF
+PTR_LO = 0x4AFF
 SOUND_NAMES = 0x0C
 
 PPQ = 96          # output resolution
@@ -155,7 +170,7 @@ DEFAULT_VOLUME = 100
 # Timbre of a voice: each WS sound record holds a timbre number (6 bits,
 # 0-63) at name+0x0f, an index into this fixed list of 64 factory timbres.
 # Unlike the sound name it survives any renaming of the sound (and it is
-# present in every voice)
+# present in every voice, even unnamed ones);
 TIMBRE_LIST = [
     'ACCORD', 'BANJO', 'BASS.ac', 'BASS.el', 'BASS.fl', 'BASS.pk',
     'BASS.sl', 'BELLS', 'BRASSff', 'BRASSpp', 'CLA_BRS', 'CLA_ORG',
@@ -269,29 +284,40 @@ class Dump:
         for s in range(32):
             e = self.d[DIR_OFFSET + 9 * s:DIR_OFFSET + 9 * s + 9]
             j = 2 * s + 1
-            ptr = (self.d[PTR_HI + 4 * j + 2] << 8) | self.d[PTR_LO + 4 * j + 2]
+            # this used PTR_HI and PTR_LO, but that pointer was changed
+            ptr = (self.d[0x4A00 + 4 * j + 2] << 8) | self.d[0x4B00 + 4 * j + 2]
             if not ptr:
                 continue
             name = e[2:9].decode('latin-1').replace('\xa0', ' ').strip()
             yield s, name, e[1], e[0], ptr
 
+    def style_ptr(self, k, pos):
+        """Start address of one of style k's six patterns (pos 0-5:
+        Intro, Fill, End, Major, Minor, 7th), or 0 when the slot is empty.
+
+        The pointer of position p of style k sits at hi byte PTR_HI + 8*k + p
+        and lo byte PTR_LO + 8*k + p; style 0's Intro is the hi byte just
+        before the hi table, so the whole run starts one byte earlier."""
+        return (self.d[PTR_HI + 8 * k + pos] << 8) | self.d[PTR_LO + 8 * k + pos]
+
     def style_slots(self):
         """Yield (slot, name, tempo, mask, start_addr) for used style slots."""
         for k in range(32):
             e = self.d[STYLE_DIR + 9 * k:STYLE_DIR + 9 * k + 9]
-            j = 2 * k
-            ptr = (self.d[PTR_HI + 4 * j + 2] << 8) | self.d[PTR_LO + 4 * j + 2]
+            ptr = self.style_ptr(k, SECTION_POS['main'])
             if not ptr:
                 continue
             name = e[2:9].decode('latin-1').replace('\xa0', ' ').strip()
             yield k, name, e[1], e[0], ptr
 
     def style_sections(self, slot):
-        """Start addresses of a user style's patterns: {section: address}."""
-        j = 2 * slot
+        """Start addresses of a user style's patterns: {section: address}.
+
+        Reads the style's six consecutive start pointers (see style_ptr):
+        Intro, Fill, End, Major, Minor and 7th loop."""
         out = {}
-        for section, pos in SECTION_POS.items():
-            ptr = (self.d[PTR_HI + 4 * j + pos] << 8) | self.d[PTR_LO + 4 * j + pos]
+        for section, pos in list(SECTION_POS.items()):
+            ptr = self.style_ptr(slot, pos)
             if ptr:
                 out[section] = ptr
         return out
@@ -598,12 +624,17 @@ SEQ_OFFSET = 0x4400
 VCE_HEADER = 6
 
 
-SETUP_ALL = 0x13CB
-SETUP_GLO = 0x5F
+# Globals ("setups"): 128 records of 96 bytes, record i at SETUP_BASE + 96*i.
+# A record is [1x 1B][5 part records of 13B][1x 23B][name 7B]:
+# the part blocks start at +01 (spacing 13) and each part's instrument byte
+# is at block + 2.  The name is at record + 0x59, not at the start.
+# A previous version of this code fetched the five part voices _after_ the 
+# global name instead of _before_. This has been corrected.
+SETUP_BASE = 0x1372
+SETUP_GLO = 0x06            # .GLO: 6-byte section header, then the records
 SETUP_SIZE = 96
 SONG_SETUPS = 32
 STYLE_SETUPS = 64
-PART_RECORDS = 9
 PART_SIZE = 13
 
 
@@ -617,16 +648,16 @@ def sibling(folder, ext):
 
 
 def setup_sounds(setups, base, index, sounds, dump):
-    """Sounds of setup number index, for tracks 1-4: {track: sound}.
+    """Sounds of global record index, for tracks 1-4: {track: sound}.
 
     The drum part and drum sounds on other parts are left out, as are
     unnamed (unused) sounds: some files keep stale setups there."""
     if setups is None:
         return {}
-    o = base + SETUP_SIZE * index + PART_RECORDS
+    rec = base + SETUP_SIZE * index
     out = {}
     for trk in range(1, 5):
-        sound = setups[o + PART_SIZE * trk + 1]
+        sound = setups[rec + 1 + PART_SIZE * trk + 2]
         name = sounds[sound] if sound < len(sounds) else ''
         if name and not is_drum_voice(sound, dump):
             out[trk] = sound
@@ -660,7 +691,7 @@ class Source:
             self.dump = Dump(data)
             voices = self.dump
             kit = self.dump.drum_notes()
-            self.setups, self.setup_base = data, SETUP_ALL
+            self.setups, self.setup_base = data, SETUP_BASE
         self.drum_map = {} if drum_map is None else {**kit, **drum_map}
         self.timbres = None
         if voices is None:
@@ -669,7 +700,11 @@ class Source:
             self.timbres = voices.sound_timbres()
             self.sounds = voices.sound_names()
             self.kinds = resolve_sounds(self.sounds, voices.sound_params())
-            voices.kinds = self.kinds
+        # is_drum_voice()/voice_program() read the kinds and timbres off
+        # the dump they are given; on the .SEQ path the voices come from a
+        # separate .VCE Dump, so wire them onto self.dump as well.
+        self.dump.kinds = self.kinds
+        self.dump.timbre_list = self.timbres
 
     def setup(self, index):
         return setup_sounds(self.setups, self.setup_base, index, self.kinds,
@@ -732,20 +767,44 @@ NOTE_PC = {'C': 0, 'D': 2, 'E': 4, 'F': 5, 'G': 7, 'A': 9, 'B': 11}
 # pitch class -> chord pitch class), relative to the pattern's root.
 CHORD_TYPES = {
     '': {},
-    'm': {4: 3},
-    '7': {9: 10, 11: 10},
-    'm7': {4: 3, 9: 10, 11: 10},
-    'maj7': {9: 11},
+    'm': {4: 3}, # not used, minor loop is used instead
+    '7': {11: 10}, # not used, 7th loop is used instead
+    'm7': {4: 3, 9: 8, 11: 10},
+    'maj7': {10: 11},
     '6': {},
     'm6': {4: 3},
     'dim': {4: 3, 7: 6},
-    'dim7': {4: 3, 7: 6, 10: 9, 11: 9},
+    'dim7': {4: 3, 7: 6, 11: 10}, 
     'aug': {7: 8},
     '+': {7: 8},
     'sus4': {4: 5},
-    '7sus4': {4: 5, 9: 10, 11: 10},
+    '7sus4': {4: 5, 9: 10, 11: 10}, # not known by the WS arranger
 }
-CHORD_RE = re.compile(r'([A-G])([#b]?)(maj7|7sus4|sus4|dim7|dim|aug|m7|m6|m|7|6|\+)?'
+
+# The arranger picks the loop that plays under a bar from the chord's THIRD,
+# and derives the seventh-family chords from the 7th loop by modifying
+# intervals (the loop recordings are the raw material):
+#   flat 3 (minor third) -> the minor loop is the basis: min uses it as-is,
+#       dim is the minor loop with the 5 lowered.
+#   major 3              -> the major loop, as-is. sus4 is that loop with the
+#       3 raised, aug is that loop with the 5 raised.
+#   flat 7 (dominant)    -> the 7th loop; maj7 is that loop with the flat 7
+#       raised back to a regular 7, min7 is that loop with the 3 lowered.
+#       7#5 is that loop with the 5 raised.
+# The chosen loop's bars play in order and continue across bars of the same
+# type, like the keyboard does.
+# Note: the WS arranger doesn´t know altered bass chords like C/F or C/E
+def chord_loop(chord):
+    root, mapping, bass = chord
+    if mapping.get(4) == 3 and mapping.get(9) != 10:
+        # flat 3, no flat 7 -> plain minor: the minor loop as-is (dim too)
+        return 'minor'
+    if mapping.get(9) == 10 or mapping.get(9) == 11:
+        # any 7th (flat, regular, or maj7): the 7th loop is the basis,
+        # modified per chord type (min7 = flat 3 back up, maj7 = flat 7 up)
+        return 'seven'
+    return 'main'
+CHORD_RE = re.compile(r'([A-G])([#b]?)(maj7|7sus4|sus4|dim7|dim|aug|m7|m6|m|min|7|6|\+|-)?'
                       r'(?:/([A-G])([#b]?))?$')
 
 
@@ -754,9 +813,11 @@ def pitch_class(letter, accidental):
 
 
 def nearest_shift(interval):
-    """Transposition by interval semitones, kept within -5..+6."""
+    """Transposition by interval semitones, kept within -4..+7: the
+    instrument transposes up up to the 5th of the triad on the recorded
+    root, so +7 stays +7 but +8 wraps to -4."""
     interval %= 12
-    return interval - 12 if interval > 6 else interval
+    return interval - 12 if interval > 7 else interval
 
 
 def parse_chord(text):
@@ -766,13 +827,19 @@ def parse_chord(text):
         raise ValueError(f'unknown chord "{text}"')
     root = pitch_class(m.group(1), m.group(2))
     bass = pitch_class(m.group(4), m.group(5)) if m.group(4) else root
-    return root, CHORD_TYPES[m.group(3) or ''], bass
+    suffix = m.group(3) or ''
+    if suffix in ('-', 'min'):      # user's minor spelling: C- / Cmin = Cm
+        suffix = 'm'
+    return root, CHORD_TYPES[suffix], bass
 
 
 SECTION_WORDS = {
-    'intro': 'intro', 'fill': 'fill', 'main': 'main', 'a': 'main',
-    'var': 'variation', 'variation': 'variation', 'b': 'variation',
-    'end': 'ending', 'ending': 'ending',
+    'intro': 'intro', 
+    'fill': 'fill', 
+    'end': 'ending', 'ending': 'ending', 
+    'main': 'main', 'a': 'main', 'major´: 'main´ 
+    'var': 'minor', 'variation': 'minor', 'minor': 'minor', 'min': 'minor', 'm': 'minor', 
+    '7': 'seven', '7th': 'seven'
 }
 
 
@@ -781,7 +848,8 @@ def parse_chords(text):
 
     Bars are separated by spaces or "|"; "C,G" splits a bar evenly, "C*4"
     repeats a bar, "%" repeats the previous bar.  [Intro], [Fill], [Main],
-    [Var] and [End] switch the style section, like the keyboard buttons."""
+    [Var], [Minor], [7] and [End] switch the style section, like the
+    keyboard buttons."""
     items = []
     last = None
     for token in re.split(r'[\s|]+', text.strip()):
@@ -792,7 +860,8 @@ def parse_chords(text):
             word = m.group(1).lower()
             if word not in SECTION_WORDS:
                 raise ValueError(f'unknown section "{token}" '
-                                 '(use [Intro], [Fill], [Main], [Var] or [End])')
+                                 '(use [Intro], [Fill], [Main], [Var], '
+                                 '[Minor], [7] or [End])')
             items.append(('section', SECTION_WORDS[word]))
             continue
         token, _, times = token.partition('*')
@@ -838,23 +907,29 @@ def transpose_bar(bar, bar_ticks, bar_chords, ref, held):
 
 
 SECTION_LABELS = {'intro': 'Intro', 'fill': 'Fill', 'main': 'Main',
-                  'variation': 'Variation', 'ending': 'Ending'}
+                  'minor': 'Minor', 'seven': '7th',
+                  'ending': 'Ending'}
 
 
 def arrange(patterns, items):
-    """Play a style like the keyboard: loop Main (or Variation), insert
-    Intro / Fill / Ending once when asked, and stop after the Ending.
+    """Play a style like the keyboard: loop the chord-appropriate pattern per
+    bar, insert Intro / Fill / Ending once when asked, and stop after the End.
 
     patterns: {section: [bars]}; items: from parse_chords().
-    Returns [(section, pattern bar index, chords, marker or None)]."""
+    Returns [(section, pattern bar index, chords, marker or None)].
+
+    The main loop is chosen per bar from the chord being played: minor-family
+    chords use the style's minor loop, dominant-7th chords use the 7th loop,
+    everything else uses the major loop (see chord_loop()).  Each loop plays
+    its bars in order and keeps counting across bars of the same type, so a
+    switch from major to 7th continues the 7th pattern where it left off."""
     out = []
     state = {'loop': 'main', 'pos': 0, 'shot': None, 'shot_pos': 0,
              'marker': 'Main', 'stop': False}
     warned = set()
 
     def available(section):
-        pattern = 'ending' if section == 'intro' else section
-        if patterns.get(pattern):
+        if patterns.get(section):
             return True
         if section not in warned:
             warned.add(section)
@@ -865,15 +940,18 @@ def arrange(patterns, items):
         marker, state['marker'] = state['marker'], None
         if state['shot']:
             section = state['shot']
-            pattern = 'ending' if section == 'intro' else section
-            out.append((pattern, state['shot_pos'], chords, marker))
+            out.append((section, state['shot_pos'], chords, marker))
             state['shot_pos'] += 1
-            if state['shot_pos'] >= len(patterns[pattern]):
+            if state['shot_pos'] >= len(patterns[section]):
                 state.update(shot=None, pos=0, stop=section == 'ending',
                              marker=SECTION_LABELS[state['loop']])
         else:
-            bars = patterns[state['loop']]
-            out.append((state['loop'], state['pos'] % len(bars), chords, marker))
+            # pick the loop for this bar from the chord being played
+            loop = chord_loop(chords[0]) if chords else state['loop']
+            if not patterns.get(loop):
+                loop = state['loop']
+            bars = patterns[loop]
+            out.append((loop, state['pos'] % len(bars), chords, marker))
             state['pos'] += 1
 
     last = None
@@ -883,7 +961,7 @@ def arrange(patterns, items):
         if kind == 'section':
             if not available(value):
                 continue
-            if value in ('main', 'variation'):
+            if value in ('main', 'minor', 'seven'):
                 state.update(loop=value, pos=0)
                 if not state['shot']:
                     state['marker'] = SECTION_LABELS[value]
@@ -910,9 +988,9 @@ def list_styles(path, tempo_scale):
               + f'{bar_ticks // beat}/{8 if beat == 12 else 4}, tempo {tempo * tempo_scale:g}, '
               f'sounds {[src.kinds[setup[t]] for t in sorted(setup)]}')
         print('      sections: ' + ', '.join(
-            f'{"Intro/Ending" if sec == "ending" else SECTION_LABELS[sec]} '
+            f'{SECTION_LABELS[sec]} '
             f'{n} bar{"s" if n != 1 else ""}'
-            for sec in ('main', 'variation', 'fill', 'ending')
+            for sec in ('main', 'minor', 'seven', 'fill', 'intro', 'ending')
             for n in [sections.get(sec, 0)] if n))
 
 
@@ -926,9 +1004,10 @@ def drums_only(pattern):
 def convert_styles(path, outdir, which, chords, bpm, tempo_scale, drum_map,
                    with_drums_only=False):
     """Write one MIDI per selected style slot (1-based numbers in which, or
-    all).  With a chord sequence the style is played over it; without, the
-    file holds the style's sections one after the other (Main, Variation,
-    Fill, Ending), unchanged.  Without explicit slot numbers, drums-only
+    all).  With a chord sequence the style is played over it, picking the
+    major/minor/7th loop per bar from the chord's type; without, the file
+    holds the style's sections one after the other (Main, Minor, 7th, Fill,
+    Intro, Ending), unchanged.  Without explicit slot numbers, drums-only
     styles are skipped unless with_drums_only."""
     src = Source(path, drum_map)
     written = []
@@ -952,7 +1031,7 @@ def convert_styles(path, outdir, which, chords, bpm, tempo_scale, drum_map,
             items = chords
         else:   # every section once, as stored
             items = []
-            for section in ('main', 'variation', 'fill', 'ending'):
+            for section in ('main', 'minor', 'seven', 'fill', 'intro', 'ending'):
                 if section in patterns:
                     items += [('section', section)] + [('bar', None)] * len(patterns[section])
         plan = arrange(patterns, items)
@@ -999,7 +1078,7 @@ def main():
     ap.add_argument('--chords', default='',
                     help='chord sequence for styles, one bar per chord: "C Am F G7", '
                          '"C,G" splits a bar, "F*2" repeats it, "%%" repeats the last bar; '
-                         '[Intro] [Fill] [Main] [Var] [End] switch the style section')
+                         '[Intro] [Fill] [Main] [Var] [Minor] [7] [End] switch the style section')
     ap.add_argument('--with-drums-only', action='store_true',
                     help='also convert styles that contain only drums (skipped by '
                          'default; they are mostly the factory styles left in dumps)')
