@@ -837,7 +837,7 @@ SECTION_WORDS = {
     'intro': 'intro', 
     'fill': 'fill', 
     'end': 'ending', 'ending': 'ending', 
-    'main': 'main', 'a': 'main', 'major´: 'main´ 
+    'main': 'main', 'a': 'main', 'major': 'main',
     'var': 'minor', 'variation': 'minor', 'minor': 'minor', 'min': 'minor', 'm': 'minor', 
     '7': 'seven', '7th': 'seven'
 }
